@@ -12,8 +12,16 @@ from tests.test_ui import assert_telegram_html, backend, callback_data, event, f
 TODAY = datetime.now().astimezone().date()
 
 
-def test_plan_has_a_move_button():
-    assert "mv:today" in callback_data(keyboards.agenda_keyboard("today", None))
+def test_plan_only_shows_actions_for_eligible_tasks_and_other_periods():
+    data = callback_data(keyboards.agenda_keyboard("today", None, {"days": [{"events": [event()]}]}))
+    assert data == ["ag:tomorrow", "ag:week", "dn:today", "mv:today"]
+    assert callback_data(keyboards.agenda_keyboard("today", None, {"days": []})) == ["ag:tomorrow", "ag:week"]
+    fixed = {"days": [{"events": [event(fixed=True)]}]}
+    assert "mv:today" not in callback_data(keyboards.agenda_keyboard("today", None, fixed))
+    open_task = event(deadline=f"{TODAY.isoformat()}T18:00")
+    deadline_actions = callback_data(keyboards.move_options_keyboard(open_task, "today"))
+    assert deadline_actions == [f"mt:7:{TODAY:%Y%m%d}", "mv:today"]
+    assert "Дедлайн" in messages.move_ask(open_task)
 
 
 def test_move_list_skips_done_tasks():

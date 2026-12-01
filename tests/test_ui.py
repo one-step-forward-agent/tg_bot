@@ -52,7 +52,7 @@ def proposal_reply(count=1, **extra):
 def test_proposal_texts():
     single = messages.proposal(proposal_reply())
     assert_telegram_html(single)
-    assert "Встреча &lt;с&gt; Анной" in single and "Добавить" in single
+    assert "Встреча &lt;с&gt; Анной" in single and "изменить нужное поле" in single
     untimed = messages.proposal({"draft_id": 1, "events": [event(all_day=True, recurrence="по пятницам")], "note": "Изменено ✓"})
     assert "без времени" in untimed and "По пятницам" in untimed and "Изменено" in untimed
     assert_telegram_html(untimed)
@@ -93,7 +93,7 @@ def test_callback_data_fits_telegram_limit():
     for markup in markups:
         for data in callback_data(markup):
             assert len(data.encode()) <= 64, data
-    assert len(keyboards.proposal_keyboard(1, 25).inline_keyboard) == 1 + 4  # 20 numbered buttons, 5 per row
+    assert len(keyboards.proposal_keyboard(1, 25).inline_keyboard) == 1 + 5  # all 25 numbered buttons, 5 per row
     assert callback_data(keyboards.checkin_keyboard(5, {"event_ids": []}))[0] == "ci:5:ok"
 
 
@@ -176,10 +176,12 @@ async def test_draft_confirm_edit_and_gone(backend):
     await chat.draft_action(callback)
     assert callback.answer.call_args.kwargs["show_alert"] is True
 
+    backend.draft = AsyncMock(return_value=proposal_reply(count=4))
     callback = fake_callback("dr:42:sel:3")
     await chat.draft_action(callback)
-    markup = callback.message.edit_reply_markup.call_args.kwargs["reply_markup"]
+    markup = callback.message.edit_text.call_args.kwargs["reply_markup"]
     assert "dr:42:e:3:title" in callback_data(markup)
+    assert "Задача 4 из 4" in callback.message.edit_text.call_args.args[0]
 
 
 async def test_toggle_done_and_checkin(backend):
@@ -204,14 +206,21 @@ async def test_toggle_done_and_checkin(backend):
     assert "Перенесла 2 задачи на завтра" in callback.message.edit_text.call_args.args[0]
 
     callback = fake_callback("rd:7", text="🔔 Через 15 мин")
+    callback.message.reply_markup = keyboards.reminder_keyboard(3, "https://deyla.tech/app/events/7", 7)
     await notifications.reminder_done(callback)
     assert "Выполнено" in callback.message.edit_text.call_args.args[0]
+    remaining = callback.message.edit_text.call_args.kwargs["reply_markup"]
+    assert callback_data(remaining) == []
+    assert remaining.inline_keyboard[0][0].url == "https://deyla.tech/app/events/7"
 
 
 def test_notification_keyboards():
     assert notifications.keyboard_for({"kind": "checkin", "id": 3, "payload": {"event_ids": [1], "target_label": "завтра"}}).inline_keyboard[0][0].text == "↪️ Перенести на завтра"
     reminder = notifications.keyboard_for({"kind": "reminder", "id": 3, "event_id": 5, "url": None})
     assert "rd:5" in callback_data(reminder)
+    assert callback_data(notifications.keyboard_for({"kind": "digest", "id": 3})) == ["ag:tomorrow", "ag:week"]
+    contextless = notifications.keyboard_for({"kind": "checkin", "id": 3, "payload": {"event_ids": []}})
+    assert callback_data(contextless) == ["ci:3:ok"]
 
 
 def test_evening_and_deadline_notifications():
@@ -326,29 +335,52 @@ async def test_shared_commands_render_like_the_web_chat(backend):
         markup = message.answer.call_args.kwargs.get("reply_markup")
         data = callback_data(markup) if markup else []
         if name == "advice":
-            assert data[:2] == ["adv:0", "adv:1"] and "rt:2:1" in data
+            assert data == ["rt:2:1", "rt:2:-1"]
         if name == "mark":
             assert data[0] == "dt:7:today:1"
         if name == "reminders":
             assert "rs:evening" in data
         if name == "topic":
-            assert data == ["qr:0", "qr:1", "qr:2"]
+            assert not data
         if name == "help":
             assert "Созвон &lt;завтра&gt;" in message.answer.call_args.args[0]
 
 
-async def test_discuss_advice_and_quick_reply(backend):
-    backend.topic = AsyncMock(return_value={"kind": "topic", "title": "Скоро дедлайн", "text": "Отчёт"})
+async def test_stale_advice_and_bound_contextual_replies(backend):
     callback = fake_callback("adv:1", text="💡 Советы на сегодня")
-    await chat.discuss_advice(callback)
-    backend.topic.assert_awaited_with(100, 1)
-    assert "Обсуждаем" in callback.message.answer.call_args.args[0]
+    await chat.expired_topic_reply(callback)
+    callback.answer.assert_awaited_once()
+    callback.message.answer.assert_not_awaited()
 
-    backend.chat = AsyncMock(return_value={"kind": "answer", "text": "Вот план", "message_id": 3})
-    callback = fake_callback("qr:1", text="💡 Обсуждаем")
-    await chat.quick_reply(callback)
-    backend.chat.assert_awaited_with(100, "Помоги перепланировать")
-    assert "Вот план" in callback.message.answer.call_args.args[0]
+    message = fake_message()
+    await chat.deliver(message, {"kind": "answer", "text": "Как назначить?", "message_id": 9,
+                                 "assignment_choices": [{"kind": "friend"}], "trusted_quick_replies": True,
+                                 "replies": ["Как другу", "Как другу", "Команда X"]})
+    assert callback_data(message.answer.call_args.kwargs["reply_markup"]) == ["ar:9:0", "ar:9:2"]
+    assert keyboards.contextual_reply_keyboard({
+        "kind": "answer", "message_id": 9, "replies": ["Предложение модели"],
+    }) is None
+    cancel = keyboards.contextual_reply_keyboard({
+        "kind": "answer", "message_id": 10, "trusted_quick_replies": True, "replies": ["Отменить"],
+    })
+    assert callback_data(cancel) == ["ar:10:0"]
+
+    backend.quick_reply = AsyncMock(return_value={"kind": "answer", "text": "Готов черновик", "message_id": 10})
+    callback = fake_callback("ar:9:2")
+    callback.message.chat.type = "private"
+    callback.from_user.id = 100
+    await chat.contextual_reply(callback)
+    backend.quick_reply.assert_awaited_once_with(100, 9, 2)
+    assert "Готов черновик" in callback.message.answer.call_args.args[0]
+    callback.message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
+
+    backend.quick_reply = AsyncMock(side_effect=BackendError(409, "stale"))
+    callback = fake_callback("ar:9:2")
+    callback.message.chat.type = "private"
+    callback.from_user.id = 100
+    await chat.contextual_reply(callback)
+    callback.message.answer.assert_not_awaited()
+    assert "устарел" in callback.answer.call_args.args[0]
 
 
 def test_model_markdown_becomes_telegram_html():
@@ -421,9 +453,13 @@ async def test_reminder_set_by_the_assistant_can_be_cancelled(backend):
 
     backend.cancel_reminder = AsyncMock(return_value={"kind": "cancelled", "text": "Напоминание отменено: Помыть посуду"})
     callback = fake_callback("rc:31", text)
+    callback.message.reply_markup = keyboards.reminder_set_keyboard([
+        {"id": 31, "text": "Помыть посуду"}, {"id": 32, "text": "Заказать продукты"},
+    ])
     await chat.cancel_reminder(callback)
     backend.cancel_reminder.assert_awaited_once_with(100, 31)
     assert "Напоминание отменено" in callback.message.edit_text.call_args.args[0]
+    assert callback_data(callback.message.edit_text.call_args.kwargs["reply_markup"]) == ["rc:32"]
 
     backend.cancel_reminder = AsyncMock(side_effect=BackendError(404, "gone"))
     callback = fake_callback("rc:31", text)

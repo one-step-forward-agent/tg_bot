@@ -56,6 +56,12 @@ class DaylaBackend:
     async def chat(self, chat_id: int, text: str) -> dict:
         return await self._request("POST", f"/internal/bot/chat/{chat_id}", {"text": text[:50000]}, timeout=ASSISTANT_TIMEOUT)
 
+    async def quick_reply(self, chat_id: int, message_id: int, index: int) -> dict:
+        return await self._request(
+            "POST", f"/internal/bot/chat/{chat_id}/quick-reply",
+            {"message_id": message_id, "index": index}, timeout=ASSISTANT_TIMEOUT,
+        )
+
     async def image_text(self, chat_id: int, image: str, mime: str) -> str:
         """What a photo says (base64 of its bytes); the backend reads it with the model."""
         data = await self._request("POST", f"/internal/bot/chat/{chat_id}/image-text", {"image": image, "mime": mime}, timeout=ASSISTANT_TIMEOUT)
@@ -109,6 +115,9 @@ class DaylaBackend:
 
     async def update_reminder_settings(self, chat_id: int, values: dict) -> dict:
         return await self._request("PATCH", f"/internal/bot/users/{chat_id}/reminder-settings", values)
+
+    async def social_action(self, chat_id: int, section: str, item_id: int, action: str, schedule: dict | None = None) -> dict:
+        return await self._request("POST", f"/internal/bot/chat/{chat_id}/{section}/{item_id}/{action}", schedule)
 
     async def claim_notifications(self, limit: int = 50) -> list[dict]:
         return await self._request("POST", "/internal/bot/notifications/claim", {"limit": limit})

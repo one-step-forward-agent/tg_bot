@@ -14,7 +14,9 @@ from bot.keyboards import (
     MENU_TOMORROW,
     MENU_WEEK,
     SCOPES,
+    agenda_events,
     agenda_keyboard,
+    can_move,
     done_keyboard,
     move_days_keyboard,
     move_list_keyboard,
@@ -35,7 +37,7 @@ NOTIFICATION_PREFIXES = ("☀️", "🕐", "🔔", "🌙", "⏳", "💡")
 
 async def render(chat_id: int, scope: str) -> tuple[str, object]:
     reply = await backend.agenda(chat_id, scope)
-    return messages.agenda(reply), agenda_keyboard(scope, await site.app_url())
+    return messages.agenda(reply), agenda_keyboard(scope, await site.app_url(), reply)
 
 
 async def show(message: Message, scope: str) -> None:
@@ -194,7 +196,8 @@ async def move_list(callback: CallbackQuery) -> None:
     except BackendError as error:
         await callback.answer(_failed(error), show_alert=True)
         return
-    await replace_or_answer(callback, messages.move_list(reply), move_list_keyboard(reply, scope))
+    available = any(can_move(event) for event in agenda_events(reply))
+    await replace_or_answer(callback, messages.move_list(reply, available=available), move_list_keyboard(reply, scope))
     await callback.answer()
 
 
@@ -214,10 +217,18 @@ async def move_choose(callback: CallbackQuery) -> None:
         await callback.answer(GONE if error.status == 404 else _failed(error), show_alert=True)
         return
     scope = scope if scope in SCOPES else "today"
+    if not can_move(event):
+        await callback.answer("Для этой задачи сейчас нет доступных дат переноса.", show_alert=True)
+        return
     if kind == "mp":
         await _edit(callback, messages.move_ask(event), move_options_keyboard(event, scope))
     else:
-        await _edit(callback, messages.move_days(event), move_days_keyboard(event, scope))
+        keyboard = move_days_keyboard(event, scope)
+        if len(keyboard.inline_keyboard) == 1:  # only the back button is left
+            await _edit(callback, messages.move_ask(event), move_options_keyboard(event, scope))
+            await callback.answer("Более поздние даты выходят за дедлайн.", show_alert=True)
+            return
+        await _edit(callback, messages.move_days(event), keyboard)
     await callback.answer()
 
 

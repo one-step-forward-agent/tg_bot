@@ -206,10 +206,10 @@ def proposal(reply: dict) -> str:
         parts.append(f"🗂 Куда: <b>{esc(target)}</b>")
     if reply.get("answer"):
         parts.append(f"💬 {rich(reply['answer'])}")
-    if any(event.get("event_id") for event in events):
-        parts.append("Всё верно? Нажмите <b>«Сохранить»</b> или поправьте название, дату и время.")
+    if count > 1:
+        parts.append("Чтобы изменить одну задачу, нажмите кнопку с её номером.")
     else:
-        parts.append("Всё верно? Нажмите <b>«Добавить»</b> или поправьте название, дату и время.")
+        parts.append("Используйте кнопки под черновиком, чтобы изменить нужное поле.")
     return "\n\n".join(parts)
 
 
@@ -262,22 +262,27 @@ def done_list(reply: dict) -> str:
     if not events:
         return f"✅ <b>{esc(title)}</b>\n\nЗадач нет 🌿"
     done = sum(1 for event in events if event.get("completed"))
-    return f"✅ <b>Отметьте выполненное · {esc(title)}</b>\nГотово {done} из {len(events)}. Нажмите на задачу, чтобы отметить."
+    result = f"✅ <b>Отметки выполнения · {esc(title)}</b>\nГотово {done} из {len(events)}. Нажатие ставит или снимает отметку."
+    if len(events) > 30:
+        result += " Остальные задачи можно отметить в календаре."
+    return result
 
 
-def checkin_result(result: dict) -> str:
+def checkin_result(result: dict, action: str) -> str:
     if result.get("moved"):
         moved = result["moved"]
         return f"↪️ Перенесла {moved} {plural(moved, 'задачу', 'задачи', 'задач')} на {esc(result.get('target_label') or 'другой день')}."
-    return "👍 Отлично, тогда не отвлекаю. Отмечайте выполненное — так статистика будет точнее."
+    if action == "move":
+        return "Перенос больше недоступен. Возможно, задачи изменились или уже выполнены."
+    return "👍 Принято."
 
 
-def move_list(reply: dict) -> str:
+def move_list(reply: dict, *, available: bool = True) -> str:
     title = reply.get("title") or "План"
     events = [event for day in reply.get("days") or [] for event in day["events"] if not event.get("completed")]
-    if not events:
-        return f"↪️ <b>{esc(title)}</b>\n\nПереносить нечего — невыполненных задач нет 🌿"
-    return f"↪️ <b>Что перенести? · {esc(title)}</b>\nНажмите на задачу."
+    if not available or not events:
+        return f"↪️ <b>{esc(title)}</b>\n\nСейчас нет задач, которые можно перенести."
+    return f"↪️ <b>Что перенести? · {esc(title)}</b>\nВыберите задачу, чтобы увидеть доступные даты."
 
 
 def move_ask(event: dict) -> str:
@@ -285,11 +290,15 @@ def move_ask(event: dict) -> str:
     today = datetime.now(start.tzinfo).date()
     when = "без времени" if event.get("all_day") else f"в {start:%H:%M}"
     keep = "" if event.get("all_day") else " Время сохранится."
-    return f"↪️ Куда перенести <b>«{esc(event['title'])}»</b>?\nСейчас: {esc(day_text(start.date(), today).lower())}, {when}.{keep}"
+    current = f"Сейчас: {esc(day_text(start.date(), today).lower())}, {when}.{keep}"
+    deadline = event.get("deadline")
+    if deadline:
+        current += f"\nДедлайн: {deadline_text(deadline, today)}."
+    return f"↪️ Куда перенести <b>«{esc(event['title'])}»</b>?\n{current}\nНажатие на дату сразу сохранит перенос."
 
 
 def move_days(event: dict) -> str:
-    return f"📅 Выберите день для <b>«{esc(event['title'])}»</b> — или напишите дату."
+    return f"📅 Выберите новую дату для <b>«{esc(event['title'])}»</b>."
 
 
 def moved(reply: dict) -> str:

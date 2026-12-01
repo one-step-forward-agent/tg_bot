@@ -13,8 +13,6 @@ MENU_DONE = "✅ Выполнено"
 MENU_STATS = "📊 Статистика"
 MENU_ADVICE = "💡 Советы"
 MENU_ANALYSIS = "📈 Анализ недели"
-# The same quick replies as under a recommendation in the web chat
-TOPIC_REPLIES = ("Как это сделать?", "Помоги перепланировать", "Что можно перенести?")
 SCOPES = {"today": "Сегодня", "tomorrow": "Завтра", "week": "Неделя"}
 CALLBACK_LIMIT = 64
 
@@ -80,23 +78,43 @@ def created_keyboard(event_ids: list[int], events: list[dict], app_url: str | No
     return InlineKeyboardMarkup(inline_keyboard=[row]) if row else None
 
 
-def agenda_keyboard(current: str | None, app_url: str | None) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text=f"• {label} •" if scope == current else label, callback_data=f"ag:{scope}") for scope, label in SCOPES.items()]]
-    if current in SCOPES:
-        rows.append([
-            InlineKeyboardButton(text="✅ Отметить выполненные", callback_data=f"dn:{current}"),
-            InlineKeyboardButton(text="↪️ Перенести", callback_data=f"mv:{current}"),
-        ])
+def agenda_events(reply: dict) -> list[dict]:
+    return [event for day in reply.get("days") or [] for event in day.get("events") or [] if event.get("id")]
+
+
+def can_move(event: dict) -> bool:
+    if not event.get("id") or not event.get("start") or event.get("completed") or event.get("fixed"):
+        return False
+    if not event.get("deadline"):
+        return True
+    current, today = event_day(event)
+    first = today + timedelta(days=1) if current == today else today
+    return date_can_move(event, first)
+
+
+def agenda_keyboard(current: str | None, app_url: str | None, reply: dict) -> InlineKeyboardMarkup:
+    # The heading already identifies the period currently displayed.
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"ag:{scope}") for scope, label in SCOPES.items() if scope != current]]
+    events = agenda_events(reply)
+    actions = []
+    if current in SCOPES and any(not event.get("completed") for event in events):
+        actions.append(InlineKeyboardButton(text="✅ Отметить задачи", callback_data=f"dn:{current}"))
+    if current in SCOPES and any(can_move(event) for event in events):
+        actions.append(InlineKeyboardButton(text="↪️ Выбрать задачу для переноса", callback_data=f"mv:{current}"))
+    rows.extend([action] for action in actions)
     url = public_url(app_url)
     if url:
-        rows.append([InlineKeyboardButton(text="↗️ Календарь в Dayla", url=f"{url}/app/calendar")])
+        day = reply.get("date")
+        view = "week" if current == "week" else "day"
+        path = f"/app/calendar?view={view}&day={day}" if day else "/app/calendar"
+        rows.append([InlineKeyboardButton(text="↗️ Календарь в Dayla", url=f"{url}{path}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def reminder_keyboard(notification_id: int, url: str | None, event_id: int | None = None) -> InlineKeyboardMarkup:
     row = [
-        InlineKeyboardButton(text="⏰ +10 мин", callback_data=f"sn:{notification_id}:10"),
-        InlineKeyboardButton(text="⏰ +1 час", callback_data=f"sn:{notification_id}:60"),
+        InlineKeyboardButton(text="🔔 Напомнить через 10 мин", callback_data=f"sn:{notification_id}:10"),
+        InlineKeyboardButton(text="Через 1 час", callback_data=f"sn:{notification_id}:60"),
     ]
     rows = [row]
     if event_id:
@@ -117,7 +135,7 @@ def reminder_set_keyboard(reminders: list[dict]) -> InlineKeyboardMarkup | None:
 
 def digest_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="📅 План на сегодня", callback_data="ag:today"), InlineKeyboardButton(text="📆 Неделя", callback_data="ag:week")]]
+        inline_keyboard=[[InlineKeyboardButton(text="🗓 План на завтра", callback_data="ag:tomorrow"), InlineKeyboardButton(text="📆 Неделя", callback_data="ag:week")]]
     )
 
 
@@ -144,13 +162,23 @@ def rated(markup: InlineKeyboardMarkup | None, message_id: int, value: int) -> I
     return InlineKeyboardMarkup(inline_keyboard=[*rows, rating_row(message_id, value or None)])
 
 
-def advice_keyboard(count: int, message_id: int | None) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text=f"💬 Обсудить {index + 1}" if count > 1 else "💬 Обсудить", callback_data=f"adv:{index}") for index in range(min(count, 3))]]
-    return with_rating(InlineKeyboardMarkup(inline_keyboard=rows), message_id)
-
-
-def topic_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=text, callback_data=f"qr:{index}")] for index, text in enumerate(TOPIC_REPLIES)])
+def contextual_reply_keyboard(reply: dict) -> InlineKeyboardMarkup | None:
+    message_id = reply.get("message_id")
+    if not message_id or reply.get("trusted_quick_replies") is not True:
+        return None
+    rows = []
+    shown = set()
+    choices = reply.get("assignment_choices") or []
+    for index, option in enumerate(reply.get("replies") or []):
+        if not isinstance(option, str) or not option.strip() or option.strip() in shown:
+            continue
+        label = option.strip()
+        shown.add(label)
+        team = choices[index] if index < len(choices) else {}
+        if team.get("team_name") and team["team_name"] != team.get("team_tag"):
+            label = f"{label} · {team['team_name']}"
+        rows.append([InlineKeyboardButton(text=label[:64], callback_data=f"ar:{message_id}:{index}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 def delete_keyboard(draft_id: int, count: int, series: bool = False) -> InlineKeyboardMarkup:
@@ -174,9 +202,12 @@ def delete_keyboard(draft_id: int, count: int, series: bool = False) -> InlineKe
 
 def evening_keyboard(notification_id: int, payload: dict | None) -> InlineKeyboardMarkup:
     rows = []
-    if (payload or {}).get("event_ids"):
-        rows.append([InlineKeyboardButton(text="↪️ Перенести невыполненное на завтра", callback_data=f"ci:{notification_id}:move")])
-    rows.append([InlineKeyboardButton(text="🗓 План на завтра", callback_data="ag:tomorrow"), InlineKeyboardButton(text="✅ Отметить выполненные", callback_data="dn:today")])
+    payload = payload or {}
+    if payload.get("event_ids") and payload.get("target_label"):
+        rows.append([InlineKeyboardButton(text="↪️ Перенести перечисленные задачи", callback_data=f"ci:{notification_id}:move")])
+    rows.append([InlineKeyboardButton(text="🗓 План на завтра", callback_data="ag:tomorrow")])
+    if payload.get("event_ids"):
+        rows.append([InlineKeyboardButton(text="✅ Отметить задачи", callback_data="dn:today")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -198,21 +229,23 @@ def updated_keyboard(events: list[dict], app_url: str | None) -> InlineKeyboardM
 
 def settings_keyboard(values: dict, app_url: str | None) -> InlineKeyboardMarkup:
     leads = set(values["lead_times"])
-    rows = [
-        [InlineKeyboardButton(text="⏸ Выключить напоминания" if values["enabled"] else "▶️ Включить напоминания", callback_data="rs:enabled")],
-        *[
+    enabled = values["enabled"]
+    rows = [[InlineKeyboardButton(text="⏸ Выключить напоминания" if enabled else "▶️ Включить напоминания", callback_data="rs:enabled")]]
+    if enabled:
+        rows += [
             [
                 InlineKeyboardButton(text=("✓ " if minutes in leads else "") + format_lead(minutes), callback_data=f"rs:lead:{minutes}")
                 for minutes in LEAD_PRESETS[start : start + 3]
             ]
             for start in range(0, len(LEAD_PRESETS), 3)
-        ],
-        [InlineKeyboardButton(text=("✓ " if values["daily_digest_enabled"] else "") + "☀️ Утренний план", callback_data="rs:digest")],
-        [
-            InlineKeyboardButton(text=("✓ " if values.get("evening_enabled") else "") + "🌙 Итоги дня", callback_data="rs:evening"),
-            InlineKeyboardButton(text=("✓ " if values.get("deadline_enabled") else "") + "⏳ Дедлайны", callback_data="rs:deadline"),
-        ],
-    ]
+        ]
+        rows += [
+            [InlineKeyboardButton(text=("✓ " if values["daily_digest_enabled"] else "") + "☀️ Утренний план", callback_data="rs:digest")],
+            [
+                InlineKeyboardButton(text=("✓ " if values.get("evening_enabled") else "") + "🌙 Итоги дня", callback_data="rs:evening"),
+                InlineKeyboardButton(text=("✓ " if values.get("deadline_enabled") else "") + "⏳ Дедлайны", callback_data="rs:deadline"),
+            ],
+        ]
     url = public_url(app_url)
     if url:
         rows.append([InlineKeyboardButton(text="⚙️ Все настройки в Dayla", url=f"{url}/app/account#reminders")])
@@ -229,10 +262,10 @@ def proposal_keyboard(draft_id: int, count: int, change: bool = False, target: s
     if count == 1:
         rows += edit_rows(draft_id, 0)
     else:
-        numbers = [InlineKeyboardButton(text=f"✏️ {index + 1}", callback_data=f"dr:{draft_id}:sel:{index}") for index in range(min(count, 20))]
+        numbers = [InlineKeyboardButton(text=f"✏️ {index + 1}", callback_data=f"dr:{draft_id}:sel:{index}") for index in range(min(count, 40))]
         rows += [numbers[start : start + 5] for start in range(0, len(numbers), 5)]
     if target:
-        rows.append([InlineKeyboardButton(text=f"🗂 Куда: {target}", callback_data=f"dr:{draft_id}:to")])
+        rows.append([InlineKeyboardButton(text="🗂 Изменить выбор календарей", callback_data=f"dr:{draft_id}:to")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -255,9 +288,9 @@ def edit_rows(draft_id: int, index: int) -> list[list[InlineKeyboardButton]]:
             InlineKeyboardButton(text="🕒 Время", callback_data=f"dr:{draft_id}:e:{index}:time"),
         ],
         [
-            InlineKeyboardButton(text="🔁 Повтор", callback_data=f"dr:{draft_id}:e:{index}:repeat"),
-            InlineKeyboardButton(text="⏳ Период", callback_data=f"dr:{draft_id}:e:{index}:period"),
-            InlineKeyboardButton(text="🔔 Напомнить", callback_data=f"dr:{draft_id}:e:{index}:reminder"),
+            InlineKeyboardButton(text="🔁 Повторение", callback_data=f"dr:{draft_id}:e:{index}:repeat"),
+            InlineKeyboardButton(text="⏳ Последний день", callback_data=f"dr:{draft_id}:e:{index}:period"),
+            InlineKeyboardButton(text="🔔 Напоминание", callback_data=f"dr:{draft_id}:e:{index}:reminder"),
         ],
     ]
 
@@ -276,27 +309,26 @@ def proposal_item_keyboard(draft_id: int, index: int) -> InlineKeyboardMarkup:
 
 def done_keyboard(reply: dict, scope: str) -> InlineKeyboardMarkup:
     rows = []
-    for day in reply.get("days") or []:
-        for event in day["events"]:
-            if len(rows) >= 30:
-                break
-            when = "без времени" if event.get("all_day") else event["start"][11:16]
-            if scope == "week":
-                when = f"{event['start'][8:10]}.{event['start'][5:7]} {when}"
-            mark = "✅" if event.get("completed") else "⬜"
-            label = f"{mark} {when} · {event['title']}"
-            rows.append([InlineKeyboardButton(text=label[:60], callback_data=f"dt:{event['id']}:{scope}:{0 if event.get('completed') else 1}")])
+    for event in sorted(agenda_events(reply), key=lambda task: bool(task.get("completed")))[:30]:
+        when = "без времени" if event.get("all_day") else event["start"][11:16]
+        if scope == "week":
+            when = f"{event['start'][8:10]}.{event['start'][5:7]} {when}"
+        mark = "✅" if event.get("completed") else "⬜"
+        label = f"{mark} {when} · {event['title']}"
+        rows.append([InlineKeyboardButton(text=label[:60], callback_data=f"dt:{event['id']}:{scope}:{0 if event.get('completed') else 1}")])
     rows.append([InlineKeyboardButton(text="← К плану", callback_data=f"ag:{scope}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def checkin_keyboard(notification_id: int, payload: dict | None) -> InlineKeyboardMarkup:
     payload = payload or {}
-    first = []
+    rows = []
+    if payload.get("event_ids") and payload.get("target_label"):
+        rows.append([InlineKeyboardButton(text=f"↪️ Перенести на {payload['target_label']}"[:60], callback_data=f"ci:{notification_id}:move")])
+    rows.append([InlineKeyboardButton(text="👍 Успеваю", callback_data=f"ci:{notification_id}:ok")])
     if payload.get("event_ids"):
-        first.append(InlineKeyboardButton(text=f"↪️ Перенести на {payload.get('target_label') or 'другой день'}", callback_data=f"ci:{notification_id}:move"))
-    first.append(InlineKeyboardButton(text="👍 Успеваю", callback_data=f"ci:{notification_id}:ok"))
-    return InlineKeyboardMarkup(inline_keyboard=[first, [InlineKeyboardButton(text="✅ Отметить выполненные", callback_data="dn:today")]])
+        rows.append([InlineKeyboardButton(text="✅ Отметить задачи", callback_data="dn:today")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ---------- moving a task: choose it, then "Завтра", "Послезавтра" or another day ----------
@@ -317,42 +349,58 @@ def move_to(event_id: int, day: date) -> str:
 
 def move_list_keyboard(reply: dict, scope: str) -> InlineKeyboardMarkup:
     rows = []
-    for day in reply.get("days") or []:
-        for event in day["events"]:
-            if event.get("completed") or len(rows) >= 30:
-                continue
-            when = "без времени" if event.get("all_day") else event["start"][11:16]
-            if scope == "week":
-                when = f"{event['start'][8:10]}.{event['start'][5:7]} {when}"
-            rows.append([InlineKeyboardButton(text=f"↪️ {when} · {event['title']}"[:60], callback_data=f"mp:{event['id']}:{scope}")])
+    for event in [event for event in agenda_events(reply) if can_move(event)][:30]:
+        when = "без времени" if event.get("all_day") else event["start"][11:16]
+        if scope == "week":
+            when = f"{event['start'][8:10]}.{event['start'][5:7]} {when}"
+        rows.append([InlineKeyboardButton(text=f"↪️ {when} · {event['title']}"[:60], callback_data=f"mp:{event['id']}:{scope}")])
     rows.append([InlineKeyboardButton(text="← К плану", callback_data=f"ag:{scope}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def date_can_move(event: dict, day: date) -> bool:
+    start = datetime.fromisoformat(event["start"])
+    deadline = event.get("deadline")
+    if day == start.date():
+        return False
+    if not deadline:
+        return True
+    due = datetime.fromisoformat(deadline)
+    end = datetime.fromisoformat(event.get("end") or event["start"])
+    target_end = end + (day - start.date())
+    if event.get("all_day"):
+        if event.get("end"):
+            target_end -= timedelta(microseconds=1)  # all-day end is exclusive
+        return target_end.date() <= due.date()
+    return target_end <= (due if due.tzinfo else due.replace(tzinfo=target_end.tzinfo))
+
+
 def move_options_keyboard(event: dict, scope: str) -> InlineKeyboardMarkup:
-    current, today = event_day(event)
+    _, today = event_day(event)
     options = [("Сегодня", today), ("Завтра", today + timedelta(days=1)), ("Послезавтра", today + timedelta(days=2))]
     quick = [
         InlineKeyboardButton(text=f"{label}, {WEEKDAYS_SHORT[day.weekday()]} {day.day}", callback_data=move_to(event["id"], day))
         for label, day in options
-        if day != current
+        if date_can_move(event, day)
     ]
     rows = [quick] if quick else []
-    rows.append([InlineKeyboardButton(text="📅 Другой день", callback_data=f"mo:{event['id']}:{scope}")])
+    if any(date_can_move(event, today + timedelta(days=offset)) for offset in range(3, 5)):
+        rows.append([InlineKeyboardButton(text="📅 Другой день", callback_data=f"mo:{event['id']}:{scope}")])
     rows.append([InlineKeyboardButton(text="← Назад", callback_data=f"mv:{scope}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def move_days_keyboard(event: dict, scope: str) -> InlineKeyboardMarkup:
-    current, today = event_day(event)
+    _, today = event_day(event)
     days = [today + timedelta(days=offset) for offset in range(3, 3 + MOVE_PICKER_DAYS)]
     buttons = [
         InlineKeyboardButton(text=f"{WEEKDAYS_SHORT[day.weekday()]} {day:%d.%m}", callback_data=move_to(event["id"], day))
         for day in days
-        if day != current
+        if date_can_move(event, day)
     ]
     rows = [buttons[start : start + 4] for start in range(0, len(buttons), 4)]
-    rows.append([InlineKeyboardButton(text="✍️ Написать дату", callback_data=f"mw:{event['id']}")])
+    if any(date_can_move(event, day) for day in days) or not event.get("deadline"):
+        rows.append([InlineKeyboardButton(text="✍️ Написать дату", callback_data=f"mw:{event['id']}")])
     rows.append([InlineKeyboardButton(text="← Назад", callback_data=f"mp:{event['id']}:{scope}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

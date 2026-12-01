@@ -3,9 +3,11 @@ import logging
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from bot.config import settings
+from bot.handlers import social
+from bot.services import site
 from bot.keyboards import checkin_keyboard, deadline_keyboard, digest_keyboard, evening_keyboard, reminder_keyboard
 from bot.services.backend import BackendError, backend
 from bot.templates import messages
@@ -14,7 +16,10 @@ router = Router()
 logger = logging.getLogger(__name__)
 
 
-def keyboard_for(item: dict):
+def keyboard_for(item: dict, app_url: str | None = None):
+    card = (item.get("payload") or {}).get("card")
+    if item.get("kind") in ("friend", "friend_start") and isinstance(card, dict):
+        return social.keyboard(card, app_url)
     if item.get("kind") == "reminder":
         return reminder_keyboard(item["id"], item.get("url"), item.get("event_id"))
     if item.get("kind") == "custom":
@@ -33,7 +38,12 @@ def keyboard_for(item: dict):
 
 async def deliver(bot: Bot, item: dict) -> None:
     try:
-        await bot.send_message(item["chat_id"], item["text"], reply_markup=keyboard_for(item))
+        social_notification = item.get("kind") in ("friend", "friend_start")
+        app_url = await site.app_url() if social_notification else None
+        markup = keyboard_for(item, app_url)
+        card = (item.get("payload") or {}).get("card") if social_notification else None
+        text = social.card_text(card, markup) if isinstance(card, dict) and card.get("kind") in social.KINDS else item["text"]
+        await bot.send_message(item["chat_id"], text, reply_markup=markup)
     except TelegramRetryAfter as error:
         await backend.ack_notification(item["id"], ok=False, error=f"retry after {error.retry_after}s")
         await asyncio.sleep(error.retry_after)
@@ -61,6 +71,18 @@ async def worker(bot: Bot) -> None:
         await asyncio.sleep(settings.NOTIFICATION_POLL_SECONDS)
 
 
+def remaining_actions(message: Message, removed: tuple[str, ...]) -> InlineKeyboardMarkup | None:
+    markup = message.reply_markup
+    if not markup:
+        return None
+    rows = []
+    for row in markup.inline_keyboard:
+        remaining = [button for button in row if not (button.callback_data or "").startswith(removed)]
+        if remaining:
+            rows.append(remaining)
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
 @router.callback_query(F.data.startswith("sn:"))
 async def snooze(callback: CallbackQuery) -> None:
     if not isinstance(callback.message, Message):
@@ -72,10 +94,11 @@ async def snooze(callback: CallbackQuery) -> None:
     except (ValueError, BackendError):
         await callback.answer("Не получилось отложить напоминание", show_alert=True)
         return
+    markup = remaining_actions(callback.message, ("sn:",))
     try:
-        await callback.message.edit_text(f"{callback.message.html_text}\n\n<i>{messages.snoozed(int(minutes))}</i>", reply_markup=None)
+        await callback.message.edit_text(f"{callback.message.html_text}\n\n<i>{messages.snoozed(int(minutes))}</i>", reply_markup=markup)
     except TelegramBadRequest:
-        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.edit_reply_markup(reply_markup=markup)
     await callback.answer(messages.snoozed(int(minutes)))
 
 
@@ -89,10 +112,11 @@ async def reminder_done(callback: CallbackQuery) -> None:
     except (ValueError, BackendError):
         await callback.answer("Не получилось отметить задачу", show_alert=True)
         return
+    markup = remaining_actions(callback.message, ("rd:", "sn:"))
     try:
-        await callback.message.edit_text(f"{callback.message.html_text}\n\n✅ <i>Выполнено</i>", reply_markup=None)
+        await callback.message.edit_text(f"{callback.message.html_text}\n\n✅ <i>Выполнено</i>", reply_markup=markup)
     except TelegramBadRequest:
-        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.edit_reply_markup(reply_markup=markup)
     await callback.answer("Выполнено ✓")
 
 
@@ -107,8 +131,9 @@ async def checkin_answer(callback: CallbackQuery) -> None:
     except (ValueError, BackendError):
         await callback.answer("Не получилось — попробуйте ещё раз", show_alert=True)
         return
+    markup = remaining_actions(callback.message, ("ci:",))
     try:
-        await callback.message.edit_text(f"{callback.message.html_text}\n\n<i>{messages.checkin_result(result)}</i>", reply_markup=None)
+        await callback.message.edit_text(f"{callback.message.html_text}\n\n<i>{messages.checkin_result(result, action)}</i>", reply_markup=markup)
     except TelegramBadRequest:
-        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.edit_reply_markup(reply_markup=markup)
     await callback.answer()

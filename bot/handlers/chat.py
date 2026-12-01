@@ -2,26 +2,26 @@ import asyncio
 import base64
 import logging
 import os
+import re
 import tempfile
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType, ContentType
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import CallbackQuery, ForceReply, Message
+from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardMarkup, Message
 from aiogram.utils.chat_action import ChatActionSender
 
 from bot.handlers.account import report
+from bot.handlers import social
 from aiogram.filters import Command
 
 from bot.keyboards import (
-    TOPIC_REPLIES,
-    advice_keyboard,
+    contextual_reply_keyboard,
     agenda_keyboard,
     created_keyboard,
     delete_keyboard,
     done_keyboard,
     settings_keyboard,
-    topic_keyboard,
     expand_ids,
     proposal_item_keyboard,
     proposal_keyboard,
@@ -51,6 +51,9 @@ async def deliver(message: Message, reply: dict) -> None:
     app_url = await site.app_url()
     kind = reply.get("kind")
     rating = reply.get("message_id")
+    if kind in social.KINDS:
+        await social.deliver(message, reply, app_url)
+        return
     if kind == "proposal":
         await message.answer(messages.proposal(reply), reply_markup=proposal_markup(reply))
     elif kind == "delete_proposal":
@@ -62,21 +65,22 @@ async def deliver(message: Message, reply: dict) -> None:
     elif kind == "agenda" and reply.get("mark"):
         await message.answer(messages.done_list(reply), reply_markup=done_keyboard(reply, reply.get("scope") or "today"))
     elif kind == "agenda":
-        await message.answer(messages.agenda(reply), reply_markup=with_rating(agenda_keyboard(reply.get("scope"), app_url), rating))
+        await message.answer(messages.agenda(reply), reply_markup=with_rating(agenda_keyboard(reply.get("scope"), app_url, reply), rating))
     elif kind == "stats":
         await message.answer(messages.stats(reply), reply_markup=with_rating(None, rating))
     elif kind == "help":
         await message.answer(messages.help_sections(reply))
     elif kind == "advice":
-        await message.answer(messages.advice(reply), reply_markup=advice_keyboard(len(reply.get("items") or []), rating))
+        await message.answer(messages.advice(reply), reply_markup=with_rating(None, rating))
     elif kind == "reminders":
         await message.answer(messages.reminder_settings(None, reply["settings"]), reply_markup=settings_keyboard(reply["settings"], app_url))
     elif kind == "reminder":
         await message.answer(messages.reminder_set(reply), reply_markup=with_rating(reminder_set_keyboard(reply.get("reminders") or []), rating))
     elif kind == "topic":
-        await message.answer(messages.topic(reply), reply_markup=topic_keyboard())
+        await message.answer(messages.topic(reply), reply_markup=with_rating(None, rating))
     elif kind == "answer":
-        await message.answer(messages.answer(reply["text"]), reply_markup=with_rating(None, rating))
+        actions = contextual_reply_keyboard(reply)
+        await message.answer(messages.answer(reply["text"]), reply_markup=actions or with_rating(None, rating))
     elif kind == "not_found":
         await message.answer(messages.not_found(reply["text"]), reply_markup=with_rating(None, rating))
     elif kind in ("edit_error", "cancelled"):
@@ -127,7 +131,17 @@ async def ensure_linked(message: Message) -> bool:
 
 @router.message(F.text & ~F.text.startswith("/"))
 async def text_message(message: Message) -> None:
-    await ask(message, message.text)
+    text = message.text
+    original = message.reply_to_message
+    # Match the bilingual invitation sent by the inactivity notification.
+    if original and original.from_user and original.from_user.id == message.bot.id:
+        quoted = original.text or ""
+        if any(prompt in quoted for prompt in (
+            "начни новое с «План: …».",
+            "start a message with “Plan: …”.",
+        )) and not re.match(r"^(?:план|цель|plan|goal)\s*:", text.strip(), re.I):
+            text = f"План: {text}"
+    await ask(message, text)
 
 
 @router.message(Command("advice", "analysis"))
@@ -136,34 +150,40 @@ async def shared_command(message: Message) -> None:
     await ask(message, "/advice" if message.text.startswith("/advice") else "проанализируй мою неделю")
 
 
-@router.callback_query(F.data.startswith("adv:"))
-async def discuss_advice(callback: CallbackQuery) -> None:
-    """"Обсудить" under advice: the recommendation becomes the topic, like in the web chat."""
-    if not isinstance(callback.message, Message):
-        await callback.answer()
-        return
-    try:
-        reply = await backend.topic(callback.message.chat.id, int(callback.data.split(":")[1]))
-    except (ValueError, BackendError):
-        await callback.answer("Совет устарел — запросите советы ещё раз", show_alert=True)
-        return
-    await callback.message.answer(messages.topic(reply), reply_markup=topic_keyboard())
-    await callback.answer()
+@router.callback_query(F.data.startswith("adv:") | F.data.startswith("qr:"))
+async def expired_topic_reply(callback: CallbackQuery) -> None:
+    # Old advice buttons selected a live index and could open a different recommendation.
+    await callback.answer("Укажите в сообщении, какой совет хотите разобрать.", show_alert=True)
 
 
-@router.callback_query(F.data.startswith("qr:"))
-async def quick_reply(callback: CallbackQuery) -> None:
-    if not isinstance(callback.message, Message):
-        await callback.answer()
+@router.callback_query(F.data.startswith("ar:"))
+async def contextual_reply(callback: CallbackQuery) -> None:
+    message = callback.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE or message.chat.id != callback.from_user.id:
+        await callback.answer("Откройте последнее сообщение в личном чате с Дейлой.", show_alert=True)
         return
     try:
-        text = TOPIC_REPLIES[int(callback.data.split(":")[1])]
-    except (ValueError, IndexError):
+        _, message_id, index = callback.data.split(":")
+        reply = await backend.quick_reply(message.chat.id, int(message_id), int(index))
+    except ValueError:
         await callback.answer()
         return
+    except BackendError as error:
+        if error.status in (404, 409, 410, 422):
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
+            await callback.answer("Этот выбор устарел. Откройте последнее сообщение Дейлы.", show_alert=True)
+        else:
+            await callback.answer(error.detail if error.status == 429 else messages.backend_unavailable(), show_alert=True)
+        return
     await callback.answer()
-    await callback.message.answer(f"<i>{messages.esc(text)}</i>")
-    await ask(callback.message, text)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+    await deliver(callback.message, reply)
 
 
 @router.message(F.content_type.in_({ContentType.VOICE, ContentType.AUDIO, ContentType.VIDEO_NOTE}))
@@ -321,10 +341,17 @@ async def cancel_reminder(callback: CallbackQuery) -> None:
     except BackendError as error:
         await callback.answer("Напоминание уже пришло или отменено" if error.status == 404 else messages.backend_unavailable(), show_alert=True)
         return
+    markup = callback.message.reply_markup
+    rows = []
+    for row in markup.inline_keyboard if markup else []:
+        remaining = [button for button in row if button.callback_data != callback.data]
+        if remaining:
+            rows.append(remaining)
+    remaining_markup = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
     try:
-        await callback.message.edit_text(f"<s>{callback.message.html_text}</s>\n\n{messages.reminder_cancelled(reply['text'])}", reply_markup=None)
+        await callback.message.edit_text(f"{callback.message.html_text}\n\n{messages.reminder_cancelled(reply['text'])}", reply_markup=remaining_markup)
     except TelegramBadRequest:
-        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.edit_reply_markup(reply_markup=remaining_markup)
     await callback.answer("Отменено")
 
 
@@ -356,6 +383,10 @@ async def draft_action(callback: CallbackQuery) -> None:
                 await callback.message.edit_text(f"🗑 <b>{messages.esc(reply['text'])}</b>", reply_markup=None)
                 await callback.answer("Удалено ✓")
                 return
+            if reply.get("kind") not in ("created", "updated"):
+                await deliver(callback.message, reply)
+                await callback.answer()
+                return
             keyboard = result_keyboard(reply, await site.app_url())
             try:
                 await callback.message.edit_text(messages.created(reply), reply_markup=keyboard)
@@ -367,8 +398,15 @@ async def draft_action(callback: CallbackQuery) -> None:
             await callback.answer("Отменено")
         elif action == "sel":
             index = int(parts[3])
-            await callback.message.edit_reply_markup(reply_markup=proposal_item_keyboard(draft_id, index))
-            await callback.answer(f"Задача {index + 1}: что изменить?")
+            reply = await backend.draft(chat_id, draft_id)
+            events = reply.get("events") or []
+            if not 0 <= index < len(events):
+                await _show_proposal(callback, reply)
+                await callback.answer("Список задач в черновике изменился.", show_alert=True)
+                return
+            text = f"✏️ <b>Задача {index + 1} из {len(events)}</b>\n\n{messages.event_card(events[index])}"
+            await callback.message.edit_text(text, reply_markup=proposal_item_keyboard(draft_id, index))
+            await callback.answer()
         elif action == "back":
             await _show_proposal(callback, await backend.draft(chat_id, draft_id))
             await callback.answer()
@@ -382,14 +420,18 @@ async def draft_action(callback: CallbackQuery) -> None:
             await callback.answer()
         elif action == "to":
             reply = await backend.draft(chat_id, draft_id)
+            if reply.get("kind") != "proposal" or not messages.target_title(reply):
+                await _show_proposal(callback, reply)
+                await callback.answer("Дополнительные календари сейчас недоступны.", show_alert=True)
+                return
             if len(parts) > 3:
                 chosen = reply.get("calendars") or []
                 slug = parts[3]
+                if not any(option["slug"] == slug for option in reply["targets"]):
+                    await _show_proposal(callback, reply)
+                    await callback.answer("Этот календарь больше не подключён.", show_alert=True)
+                    return
                 reply = await backend.draft_calendars(chat_id, draft_id, [item for item in chosen if item != slug] if slug in chosen else [*chosen, slug])
-            if reply.get("kind") != "proposal":
-                await _show_proposal(callback, reply)
-                await callback.answer()
-                return
             # The checkboxes stay open for more presses; "Готово" returns to the proposal buttons
             try:
                 await callback.message.edit_text(messages.proposal(reply), reply_markup=targets_keyboard(draft_id, reply.get("targets") or [], reply.get("calendars") or []))
@@ -411,6 +453,7 @@ async def draft_action(callback: CallbackQuery) -> None:
                 pass
             await callback.answer("Этот черновик уже обработан", show_alert=True)
         elif error.status == 422:
-            await callback.answer("Этот календарь больше не подключён", show_alert=True)
+            text = "Этот календарь больше не подключён" if len(parts) > 2 and parts[2] == "to" else "Это действие сейчас недоступно"
+            await callback.answer(text, show_alert=True)
         else:
             await callback.answer("Telegram не подключён к Dayla" if error.not_linked else messages.backend_unavailable(), show_alert=True)
