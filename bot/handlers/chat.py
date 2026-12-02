@@ -80,7 +80,14 @@ async def deliver(message: Message, reply: dict) -> None:
         await message.answer(messages.topic(reply), reply_markup=with_rating(None, rating))
     elif kind == "answer":
         actions = contextual_reply_keyboard(reply)
-        await message.answer(messages.answer(reply["text"]), reply_markup=actions or with_rating(None, rating))
+        markup = actions if reply.get("planning_input") else actions or with_rating(None, rating)
+        support = reply.get("step_support")
+        if support:
+            details = messages.step_support(support)
+            if details:
+                await message.answer(details, reply_markup=markup)
+                return
+        await message.answer(messages.answer(reply["text"]), reply_markup=markup)
     elif kind == "not_found":
         await message.answer(messages.not_found(reply["text"]), reply_markup=with_rating(None, rating))
     elif kind in ("edit_error", "cancelled"):

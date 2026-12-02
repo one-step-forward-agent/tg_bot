@@ -165,6 +165,8 @@ def event_card(event: dict) -> str:
         if before.get("time"):
             was += f" {before['time']}"
         lines.append(f"<i>Было: {esc(before['title']) + ', ' if before['title'] != event['title'] else ''}{was}</i>")
+    if details := step_support(event.get("step_support") or {}):
+        lines += ["", details]
     return "\n".join(lines)
 
 
@@ -419,6 +421,17 @@ def reminder_cancelled(text: str) -> str:
 
 def answer(text: str) -> str:
     return f"💬 {rich(text)}"
+
+
+def step_support(support: dict) -> str:
+    lines = [esc(support["text"])] if support.get("text") else []
+    for item in [*support.get("links", []), *support.get("restaurant_options", [])]:
+        url = item.get("url") or ""
+        if not url.startswith("https://") or not item.get("label"):
+            continue
+        tier = f"{esc(item['tier'])} · " if item.get("tier") else ""
+        lines.append(f'• {tier}<a href="{esc(url)}">{esc(item["label"])}</a>')
+    return "\n".join(lines)
 
 
 def not_found(text: str) -> str:

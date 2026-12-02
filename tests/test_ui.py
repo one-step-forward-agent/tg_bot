@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from unittest.mock import AsyncMock, MagicMock
 
@@ -479,3 +479,49 @@ async def test_found_tasks_come_with_the_assistants_comment(backend):
     text = message.answer.call_args.args[0]
     assert_telegram_html(text)
     assert text.startswith("💬 Ближайшая — &lt;завтра&gt;") and "Встреча &lt;с&gt; Анной" in text
+
+
+def test_month_choices_keep_bound_values_in_compact_rows():
+    reply = {
+        "message_id": 45,
+        "trusted_quick_replies": True,
+        "planning_input": {"kind": "month", "min": "2030-07"},
+        "replies": ["2030-07", "2030-08", "2030-09", "2030-10"],
+    }
+    markup = keyboards.contextual_reply_keyboard(reply)
+    assert [[button.text for button in row] for row in markup.inline_keyboard] == [
+        ["07.2030", "08.2030", "09.2030"], ["10.2030"],
+    ]
+    assert callback_data(markup) == [f"ar:45:{index}" for index in range(4)]
+
+
+def test_trip_day_choices_span_months_without_losing_callback_indices():
+    first = date(2030, 7, 29)
+    last = first + timedelta(days=39)
+    markup = keyboards.contextual_reply_keyboard({
+        "message_id": 46,
+        "trusted_quick_replies": True,
+        "planning_input": {"kind": "date", "min": first.isoformat(), "max": last.isoformat()},
+        "replies": [(first + timedelta(days=offset)).isoformat() for offset in range(40)],
+    })
+    assert [len(row) for row in markup.inline_keyboard] == [5] * 8
+    assert markup.inline_keyboard[0][3].text == "01.08"
+    assert markup.inline_keyboard[-1][-1].text == "06.09"
+    assert callback_data(markup) == [f"ar:46:{index}" for index in range(40)]
+
+
+async def test_goal_step_support_renders_escaped_action_links(backend):
+    support = {
+        "text": "Рядом с <площадью> и музеем",
+        "links": [{"label": "Маршрут & время", "url": "https://www.google.com/maps/dir/?api=1&destination=Kazan"}],
+        "restaurant_options": [{"tier": "Бюджетно", "label": "Кафе <А>", "url": "https://yandex.ru/maps/?text=Kazan"}],
+    }
+    message = fake_message()
+    await chat.deliver(message, {"kind": "answer", "text": support["text"], "step_support": support})
+    rendered = message.answer.call_args.args[0]
+    assert_telegram_html(rendered)
+    assert rendered.count("Рядом с") == 1
+    assert "Рядом с &lt;площадью&gt;" in rendered
+    assert 'api=1&amp;destination=Kazan">Маршрут &amp; время</a>' in rendered
+    assert "Бюджетно · " in rendered and "Кафе &lt;А&gt;</a>" in rendered
+    assert messages.step_support(support) in messages.event_card({**event(), "step_support": support})

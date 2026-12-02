@@ -166,9 +166,10 @@ def contextual_reply_keyboard(reply: dict) -> InlineKeyboardMarkup | None:
     message_id = reply.get("message_id")
     if not message_id or reply.get("trusted_quick_replies") is not True:
         return None
-    rows = []
+    buttons = []
     shown = set()
     choices = reply.get("assignment_choices") or []
+    planning_kind = (reply.get("planning_input") or {}).get("kind")
     for index, option in enumerate(reply.get("replies") or []):
         if not isinstance(option, str) or not option.strip() or option.strip() in shown:
             continue
@@ -177,7 +178,13 @@ def contextual_reply_keyboard(reply: dict) -> InlineKeyboardMarkup | None:
         team = choices[index] if index < len(choices) else {}
         if team.get("team_name") and team["team_name"] != team.get("team_tag"):
             label = f"{label} · {team['team_name']}"
-        rows.append([InlineKeyboardButton(text=label[:64], callback_data=f"ar:{message_id}:{index}")])
+        if planning_kind == "month" and len(label) == 7 and label[4] == "-":
+            label = f"{label[5:]}.{label[:4]}"
+        elif planning_kind == "date" and len(label) == 10 and label[4] == label[7] == "-":
+            label = f"{label[8:]}.{label[5:7]}"
+        buttons.append(InlineKeyboardButton(text=label[:64], callback_data=f"ar:{message_id}:{index}"))
+    columns = {"month": 3, "date": 5}.get(planning_kind, 1)
+    rows = [buttons[index:index + columns] for index in range(0, len(buttons), columns)]
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
