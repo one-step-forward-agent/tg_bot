@@ -212,7 +212,6 @@ def evening_keyboard(notification_id: int, payload: dict | None) -> InlineKeyboa
     payload = payload or {}
     if payload.get("event_ids") and payload.get("target_label"):
         rows.append([InlineKeyboardButton(text="↪️ Перенести перечисленные задачи", callback_data=f"ci:{notification_id}:move")])
-    rows.append([InlineKeyboardButton(text="🗓 План на завтра", callback_data="ag:tomorrow")])
     if payload.get("event_ids"):
         rows.append([InlineKeyboardButton(text="✅ Отметить задачи", callback_data="dn:today")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -332,7 +331,6 @@ def checkin_keyboard(notification_id: int, payload: dict | None) -> InlineKeyboa
     rows = []
     if payload.get("event_ids") and payload.get("target_label"):
         rows.append([InlineKeyboardButton(text=f"↪️ Перенести на {payload['target_label']}"[:60], callback_data=f"ci:{notification_id}:move")])
-    rows.append([InlineKeyboardButton(text="👍 Успеваю", callback_data=f"ci:{notification_id}:ok")])
     if payload.get("event_ids"):
         rows.append([InlineKeyboardButton(text="✅ Отметить задачи", callback_data="dn:today")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

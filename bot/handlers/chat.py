@@ -139,15 +139,15 @@ async def ensure_linked(message: Message) -> bool:
 @router.message(F.text & ~F.text.startswith("/"))
 async def text_message(message: Message) -> None:
     text = message.text
-    original = message.reply_to_message
-    # Match the bilingual invitation sent by the inactivity notification.
-    if original and original.from_user and original.from_user.id == message.bot.id:
-        quoted = original.text or ""
-        if any(prompt in quoted for prompt in (
-            "начни новое с «План: …».",
-            "start a message with “Plan: …”.",
-        )) and not re.match(r"^(?:план|цель|plan|goal)\s*:", text.strip(), re.I):
-            text = f"План: {text}"
+    #original = message.reply_to_message
+    ## Match the bilingual invitation sent by the inactivity notification.
+    #if original and original.from_user and original.from_user.id == message.bot.id:
+    #    quoted = original.text or ""
+    #    if any(prompt in quoted for prompt in (
+    #        "начни новое с «План: …».",
+    #        "start a message with “Plan: …”.",
+    #    )) and not re.match(r"^(?:план|цель|plan|goal)\s*:", text.strip(), re.I):
+    #        text = f"План: {text}"
     await ask(message, text)
 
 
