@@ -43,7 +43,7 @@ async def deliver(bot: Bot, item: dict) -> None:
         markup = keyboard_for(item, app_url)
         card = (item.get("payload") or {}).get("card") if social_notification else None
         text = social.card_text(card, markup) if isinstance(card, dict) and card.get("kind") in social.KINDS else item["text"]
-        await bot.send_message(item["chat_id"], text, reply_markup=markup)
+        await bot.send_message(item["chat_id"], text, reply_markup=markup, parse_mode="HTML")
     except TelegramRetryAfter as error:
         await backend.ack_notification(item["id"], ok=False, error=f"retry after {error.retry_after}s")
         await asyncio.sleep(error.retry_after)
