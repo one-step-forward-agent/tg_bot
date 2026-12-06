@@ -130,7 +130,7 @@ async def ask(message: Message, text: str) -> None:
             await message.answer(messages.assistant_unavailable())
         elif error.status == 429:
             # The backend says which limit was reached and when the assistant answers again
-            await message.answer(error.detail)
+            await message.answer(messages.esc(error.detail))
         else:
             await report(message, error)
         return
@@ -188,7 +188,7 @@ async def research_answer(callback: CallbackQuery) -> None:
     except BackendError:
         await callback.answer(messages.short("try_again"), show_alert=True)
         return
-    text = (callback.message.html_text or "").split("\n\n")[0]
+    text = callback.message.html_text or ""
     try:
         await callback.message.edit_text(f"{text}\n\n{messages.research_answered(None if skip else option)}", reply_markup=None)
     except TelegramBadRequest:
@@ -313,7 +313,7 @@ async def send_file(message: Message, bot: Bot, file, name: str) -> None:
     except BackendError as error:
         if error.status in (413, 422, 429):
             # The file cannot be read or a limit is reached: the backend says why in words
-            await message.answer(error.detail)
+            await message.answer(messages.esc(error.detail))
         elif error.status == 503 and "Assistant" in error.detail:
             await message.answer(messages.assistant_unavailable())
         else:
@@ -363,7 +363,7 @@ async def undo(callback: CallbackQuery) -> None:
         await callback.answer(messages.backend_unavailable(), show_alert=True)
         return
     try:
-        await callback.message.edit_text(f"<s>{callback.message.html_text}</s>\n\n{messages.undone(deleted)}", reply_markup=None)
+        await callback.message.edit_text(f"{callback.message.html_text}\n\n{messages.undone(deleted)}", reply_markup=None)
     except TelegramBadRequest:
         await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer(messages.short("cancelled") if deleted else messages.short("already_deleted"))
@@ -384,7 +384,7 @@ async def cancel_reminder(callback: CallbackQuery) -> None:
         await callback.answer(messages.short("reminder_gone") if error.status == 404 else messages.backend_unavailable(), show_alert=True)
         return
     try:
-        await callback.message.edit_text(f"<s>{callback.message.html_text}</s>\n\n{messages.reminder_cancelled(reply['text'])}", reply_markup=None)
+        await callback.message.edit_text(f"{callback.message.html_text}\n\n{messages.reminder_cancelled(reply['text'])}", reply_markup=None)
     except TelegramBadRequest:
         await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer(messages.short("cancelled"))

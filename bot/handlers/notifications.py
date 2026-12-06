@@ -6,6 +6,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
 from bot.config import settings
+from bot.formatting import split_html
 from bot.i18n import using
 from bot.keyboards import checkin_keyboard, deadline_keyboard, digest_keyboard, evening_keyboard, friend_keyboard, reminder_keyboard
 from bot.services.backend import BackendError, backend
@@ -37,6 +38,9 @@ def keyboard_for(item: dict):
 
 async def deliver(bot: Bot, item: dict) -> None:
     with using(item.get("language")):
+        card = (item.get("payload") or {}).get("card")
+        if item.get("kind") in ("friend", "friend_start") and isinstance(card, dict) and card.get("text"):
+            item = {**item, "text": messages.friend_card(card)}
         await send(bot, item)
 
 
@@ -75,11 +79,24 @@ async def send_with_file(bot: Bot, item: dict, attached: dict) -> None:
         await bot.send_message(item["chat_id"], item["text"], reply_markup=keyboard_for(item))
         return
     document = BufferedInputFile(content, filename=str(attached.get("name") or "file"))
-    if len(item["text"]) <= CAPTION_LIMIT:
+    if len(split_html(item["text"], CAPTION_LIMIT)) == 1:
         await bot.send_document(item["chat_id"], document, caption=item["text"], reply_markup=keyboard_for(item))
         return
     await bot.send_message(item["chat_id"], item["text"])
     await bot.send_document(item["chat_id"], document, reply_markup=keyboard_for(item))
+
+
+async def append_result(message: Message, result: str) -> None:
+    """Document reminders have captions; edit those using the caption API."""
+    if message.caption is not None or message.document is not None:
+        caption = f"{message.html_caption}\n\n{result}" if message.caption else result
+        if len(split_html(caption, CAPTION_LIMIT)) == 1:
+            await message.edit_caption(caption=caption, reply_markup=None)
+        else:
+            await message.answer(result)
+            await message.edit_reply_markup(reply_markup=None)
+    else:
+        await message.edit_text(f"{message.html_text}\n\n{result}", reply_markup=None)
 
 
 async def worker(bot: Bot) -> None:
@@ -106,7 +123,7 @@ async def snooze(callback: CallbackQuery) -> None:
         await callback.answer(messages.short("snooze_failed"), show_alert=True)
         return
     try:
-        await callback.message.edit_text(f"{callback.message.html_text}\n\n<i>{messages.snoozed(int(minutes))}</i>", reply_markup=None)
+        await append_result(callback.message, f"<i>{messages.snoozed(int(minutes))}</i>")
     except TelegramBadRequest:
         await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer(messages.snoozed(int(minutes)))
@@ -123,7 +140,7 @@ async def reminder_done(callback: CallbackQuery) -> None:
         await callback.answer(messages.short("mark_failed"), show_alert=True)
         return
     try:
-        await callback.message.edit_text(f"{callback.message.html_text}\n\n✅ <i>{messages.short('done_label')}</i>", reply_markup=None)
+        await append_result(callback.message, f"✅ <i>{messages.short('done_label')}</i>")
     except TelegramBadRequest:
         await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer(messages.short("done"))
@@ -141,7 +158,7 @@ async def checkin_answer(callback: CallbackQuery) -> None:
         await callback.answer(messages.short("try_again"), show_alert=True)
         return
     try:
-        await callback.message.edit_text(f"{callback.message.html_text}\n\n<i>{messages.checkin_result(result)}</i>", reply_markup=None)
+        await append_result(callback.message, f"<i>{messages.checkin_result(result)}</i>")
     except TelegramBadRequest:
         await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer()

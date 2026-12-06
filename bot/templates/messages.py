@@ -34,7 +34,7 @@ def examples() -> tuple[str, ...]:
 
 
 def esc(value) -> str:
-    return html.escape(str(value or ""))
+    return html.escape("" if value is None else str(value))
 
 
 class _TagBalance(HTMLParser):
@@ -57,45 +57,115 @@ def _balanced(text: str) -> bool:
     return checker.ok and not checker.stack
 
 
-def _inline(line: str) -> str:
-    """Inline markdown of one escaped line: code first (its content is left as is), then links, bold, italic, strike."""
-    codes: list[str] = []
+class _CodeFormatting(HTMLParser):
+    """Code entities cannot overlap with emphasis or links in Telegram."""
 
-    def keep(match: re.Match) -> str:
-        codes.append(match.group(1))
-        return f"\x00{len(codes) - 1}\x00"
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[tuple[str, str]] = []
+        self.active: list[tuple[str, str]] = []
+        self.parts: list[str] = []
 
-    line = re.sub(r"`([^`\n]+)`", keep, line)
-    line = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', line)
-    line = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", line)
-    line = re.sub(r"__(?=\S)(.+?)(?<=\S)__", r"<b>\1</b>", line)
+    def handle_starttag(self, tag, attrs) -> None:
+        self.tags.append((tag, self.get_starttag_text()))
+
+    def handle_endtag(self, tag) -> None:
+        self.tags.pop()
+
+    def handle_data(self, data: str) -> None:
+        tags = self.tags
+        if any(tag in ("code", "pre") for tag, _ in tags):
+            tags = [(tag, opening) for tag, opening in tags if tag in ("code", "pre")]
+        self.transition(tags)
+        self.parts.append(esc(data))
+
+    def transition(self, tags: list[tuple[str, str]]) -> None:
+        shared = 0
+        while shared < min(len(tags), len(self.active)) and tags[shared] == self.active[shared]:
+            shared += 1
+        self.parts.extend(f"</{tag}>" for tag, _ in reversed(self.active[shared:]))
+        self.parts.extend(opening for _, opening in tags[shared:])
+        self.active = list(tags)
+
+
+def _inline(line: str, *, links: bool = True) -> str:
+    """Format escaped Markdown, keeping code and URL attributes out of substitutions."""
+    protected: list[str] = []
+
+    def keep(value: str) -> str:
+        protected.append(value)
+        return f"\x00{len(protected) - 1}\x00"
+
+    if links:
+        # Permit parentheses in URLs, e.g. Wikipedia article names.
+        line = re.sub(
+            r"`([^`\n]+)`|\[([^\]\n]+)\]\((https?://(?:[^\s()\x00]|\([^\s()]*\))+)\)",
+            lambda match: keep(
+                f"<code>{match[1]}</code>" if match[1] is not None
+                else f'<a href="{match[3]}">{_inline(match[2], links=False)}</a>'
+            ),
+            line,
+        )
+    else:
+        line = re.sub(r"`([^`\n]+)`", lambda match: keep(f"<code>{match[1]}</code>"), line)
+    if links:
+        line = re.sub(r"https?://[^\s\x00*`]+", lambda match: keep(match[0]), line)
+    line = re.sub(r"\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*", r"<b><i>\1</i></b>", line, flags=re.S)
+    line = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<b>\1</b>", line, flags=re.S)
+    line = re.sub(r"__(?=\S)(.+?)(?<=\S)__", r"<b>\1</b>", line, flags=re.S)
     line = re.sub(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])", r"<i>\1</i>", line)
     line = re.sub(r"(?<![\w_])_(?=\S)([^_\n]+?)(?<=\S)_(?![\w_])", r"<i>\1</i>", line)
-    line = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", r"<s>\1</s>", line)
-    return re.sub(r"\x00(\d+)\x00", lambda match: f"<code>{codes[int(match.group(1))]}</code>", line)
+    line = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", r"<s>\1</s>", line, flags=re.S)
+    return re.sub(r"\x00(\d+)\x00", lambda match: protected[int(match[1])], line)
 
 
 def rich(text) -> str:
     """Text written by the model, with its markdown turned into Telegram HTML; anything else is escaped.
     If the markers do not pair up into valid HTML, the text is shown plain without them."""
-    lines, in_code = [], False
-    for raw in str(text or "").splitlines():
-        if raw.strip().startswith("```"):
-            in_code = not in_code
+    lines, code = [], None
+    paragraph: list[str] = []
+
+    def flush_paragraph() -> None:
+        if paragraph:
+            lines.append(_inline("\n".join(paragraph)))
+            paragraph.clear()
+
+    fence = ""
+    # NUL is reserved for internal placeholders and is not printable Telegram text.
+    source = str(text or "").replace("\x00", "")
+    for raw in source.splitlines():
+        marker = re.fullmatch(r"\s*(`{3,}|~{3,})([^`]*)", raw)
+        if code is not None:
+            if raw.strip() == fence:
+                lines.append(f"<pre>{esc(chr(10).join(code))}</pre>")
+                code = None
+            else:
+                code.append(raw)
+            continue
+        if marker:
+            flush_paragraph()
+            fence = marker[1]
+            code = []
             continue
         line = esc(raw)
-        if in_code:
-            lines.append(f"<code>{line}</code>" if line.strip() else "")
-        elif heading := re.match(r"^\s*#{1,6}\s+(.+)$", line):
-            lines.append(f"<b>{heading.group(1).replace('*', '').replace('_', ' ').strip()}</b>")
+        if heading := re.match(r"^\s*#{1,6}\s+(.+?)(?:\s+#+)?$", line):
+            flush_paragraph()
+            lines.append(f"<b>{_inline(heading[1])}</b>")
         else:
             line = re.sub(r"^(\s*)[-*+]\s+", r"\1• ", line)
             line = re.sub(r"^\s*&gt;\s?", "", line)
-            lines.append(_inline(line))
+            paragraph.append(line)
+    flush_paragraph()
+    if code is not None:
+        lines.append(f"<pre>{esc(chr(10).join(code))}</pre>")
     result = "\n".join(lines).strip()
     if _balanced(result):
-        return result
-    plain = re.sub(r"(\*\*|__|~~|`|^#{1,6}\s+)", "", str(text or ""), flags=re.M)
+        formatter = _CodeFormatting()
+        formatter.feed(result)
+        formatter.close()
+        formatter.transition([])
+        return "".join(formatter.parts)
+    plain = re.sub(r"(\*\*|__|~~|`|^#{1,6}\s+)", "", source, flags=re.M)
     return esc(plain)
 
 

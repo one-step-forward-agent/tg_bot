@@ -7,6 +7,7 @@ from aiogram.enums import ParseMode
 from aiogram.types import BotCommand, LinkPreviewOptions
 
 from bot.config import settings
+from bot.formatting import FormattingMiddleware
 from bot.handlers import account, agenda, chat, friends, group, notifications
 from bot.i18n import LanguageMiddleware
 from bot.services.backend import backend
@@ -40,11 +41,17 @@ COMMANDS_EN = [
 ]
 
 
-async def main() -> None:
+def create_bot() -> Bot:
     bot = Bot(
         settings.TOKEN,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview=LinkPreviewOptions(is_disabled=True)),
+        default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN_V2, link_preview=LinkPreviewOptions(is_disabled=True)),
     )
+    bot.session.middleware(FormattingMiddleware())
+    return bot
+
+
+async def main() -> None:
+    bot = create_bot()
     dispatcher = Dispatcher()
     # Every answer in the language chosen on the Deyla site
     dispatcher.message.outer_middleware(LanguageMiddleware())

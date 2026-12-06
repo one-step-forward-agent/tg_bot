@@ -12,7 +12,7 @@ from bot.templates import messages
 
 NOW = datetime.now().astimezone()
 TOMORROW = (NOW + timedelta(days=1)).replace(hour=15, minute=0, second=0, microsecond=0)
-ALLOWED_TAGS = {"b", "i", "s", "code", "u", "a"}
+ALLOWED_TAGS = {"b", "i", "s", "code", "pre", "u", "a"}
 
 
 class TagChecker(HTMLParser):
@@ -118,6 +118,8 @@ def fake_message(text="") -> MagicMock:
     message.chat.id = 100
     message.text = text
     message.html_text = text
+    message.caption = None
+    message.document = None
     message.answer = AsyncMock()
     message.edit_text = AsyncMock()
     message.edit_reply_markup = AsyncMock()
@@ -412,7 +414,7 @@ def test_model_markdown_becomes_telegram_html():
     assert_telegram_html(text)
     assert "<b>План на неделю</b>" in text and "<b>Важно:</b>" in text and "<i>отчёт</i>" in text
     assert "<code>пятницы</code>" in text and "• пункт &lt;один&gt;" in text and "• пункт два" in text
-    assert "<code>code **x**</code>" in text and '<a href="https://dayla.example/app">ссылка</a>' in text
+    assert "<pre>code **x**</pre>" in text and '<a href="https://dayla.example/app">ссылка</a>' in text
     # Crossed markers cannot become broken HTML: the text falls back to plain
     crossed = messages.rich("**жирный *и** курсив*")
     assert_telegram_html(crossed)
